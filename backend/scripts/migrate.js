@@ -51,7 +51,10 @@ async function main() {
 main()
   .then(() => console.log('Database is up to date.'))
   .catch((err) => {
-    console.error(`\nMigration failed: ${err.message}`);
+    // A connection error can have an empty message (several addresses tried): show each one.
+    const detail = err.message || [err.code, ...(err.errors ?? []).map((e) => e.message)].filter(Boolean).join('; ') || String(err);
+    console.error(`\nMigration failed: ${detail}`);
+    console.error(`(database: ${process.env.PGUSER ?? '?'}@${process.env.PGHOST ?? 'localhost'}:${process.env.PGPORT ?? 5432}/${process.env.PGDATABASE ?? '?'})`);
     process.exitCode = 1;
   })
   .finally(() => client.end());

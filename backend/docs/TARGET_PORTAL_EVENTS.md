@@ -27,7 +27,8 @@ user's effective access to **that portal** changes.
 | `access.granted` | Access turned ON, first grant, or account re-activated in EMS |
 | `access.revoked` | Access turned OFF, or account deactivated/deleted in EMS |
 | `access.role_changed` | Portal role changed while access is ON |
-| `user.updated` | Profile changed (name, email, department, designation, deployment). Access unchanged. |
+| `user.updated` | Profile changed (name, email, department, designation, company, client, projects, dates, phone). Access unchanged. |
+| `org.updated` | EMS companies, clients or projects changed. Only for portals with *Send organisation* on. No `user`/`access`. |
 
 ### Headers
 
@@ -119,7 +120,51 @@ X-IAM-Signature:   v1=5d41402abc4b2a76b9719d911017c592...
 | `access.portal_flag_active` | The per-portal toggle in the dashboard. |
 | `access.account_status` | Global account status. `INACTIVE` (e.g. deactivated in EMS) blocks every portal. |
 | `access.version` | Monotonic per (user, portal). Matches the `ver` claim in portal JWTs. |
-| `reason` | `ADMIN_ACTION`, `USER_CREATED`, `EMS_DEACTIVATED`, `EMS_REACTIVATED`, `EMS_DELETED`, `PROFILE_CHANGED` |
+| `reason` | `ADMIN_ACTION`, `USER_CREATED`, `AUTO_GRANT`, `EMS_DEACTIVATED`, `EMS_REACTIVATED`, `EMS_DELETED`, `EMS_ROLE_CHANGED`, `ROLE_SOURCE_CHANGED`, `PROFILE_CHANGED`, `ORG_CHANGED` |
+| `user.company`, `user.client` | `{ id, ems_id, name }` or `null`: the company / client the employee is registered under in EMS. |
+| `user.projects` | Every project the user is on: `[{ id, ems_id, title, role, is_active, company_ems_id, client_ems_id }]`. `role` is `member`, `manager` or `hr`. A user can be on several projects. |
+| `user.joining_date`, `user.exit_date` | `YYYY-MM-DD` or `null` (from EMS). |
+| `user.phone` | Phone number from EMS, or `null`. |
+
+`deployed_project` (comma-separated titles) is kept for older receivers; use `user.projects`.
+
+### Organisation (project-based)
+
+Companies, clients and projects come from EMS (the HRMS). Every user event
+carries the user's own company, client and projects (above). Portals that
+mirror the whole organisation (e.g. Payroll) also get:
+
+- **`org.updated` events** (only when the portal's *Send organisation* setting is on;
+  sent right away when it is switched on, then on every change). Same headers and
+  signature as other events; `user` is absent:
+
+  ```json
+  {
+    "id": "…", "type": "org.updated", "api_version": "2026-10-01",
+    "occurred_at": "2026-10-26T08:00:00.000Z", "reason": "EMS_ORG_SYNCED",
+    "portal": { "code": "PAYROLL" },
+    "org": {
+      "companies": [{ "id": "…", "ems_id": 1, "name": "SoloChoicez", "is_active": true }],
+      "clients":   [{ "id": "…", "ems_id": 50, "name": "NITB", "is_active": true, "company_id": "…", "company_ems_id": 1 }],
+      "projects":  [{ "id": "…", "ems_id": 4, "title": "Apollo", "status": "in_progress", "is_active": true,
+                      "start_date": "2026-01-01", "end_date": null,
+                      "company_id": "…", "company_ems_id": 1, "company_name": "SoloChoicez",
+                      "client_id": "…", "client_ems_id": 50, "client_name": "NITB", "user_count": 12 }]
+    },
+    "actor": { "id": null, "label": "EMS_WEBHOOK" }
+  }
+  ```
+
+  The catalogue is complete: anything EMS removed is still listed with `is_active: false`.
+  `reason` is `EMS_ORG_SYNCED` or `PORTAL_SUBSCRIBED`.
+
+- **`GET /api/v1/portal-sync/org`** (Basic `PORTAL_CODE:webhook_secret`): the same
+  `org` object on demand — for the first load and as a safety net.
+
+When a company, client or project a user belongs to changes, each such user also
+gets a `user.updated` event with reason `ORG_CHANGED`. `GET /api/v1/portal-sync/access`
+rows include `staff_id`, `department`, `designation`, `company`, `client`, `projects`,
+`joining_date`, `exit_date` and `phone` as well.
 
 ### Portal obligations
 
