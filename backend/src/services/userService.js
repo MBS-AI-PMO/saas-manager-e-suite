@@ -389,7 +389,7 @@ export async function getUserById(id, client = { query }) {
   return rows[0];
 }
 
-export async function listUsers({ search, source, status, department_id, project_id, company_id, portal_code, access, page, page_size }) {
+export async function listUsers({ search, source, status, department_id, project_id, company_id, client_id, portal_code, access, page, page_size }) {
   // Dashboard-only admin accounts are not managed identities: hide them.
   // (An EMS employee who is also an admin still appears.)
   const where = [`NOT (u.saas_admin_role IS NOT NULL AND u.source = 'DIRECT_SAAS')`];
@@ -410,6 +410,12 @@ export async function listUsers({ search, source, status, department_id, project
   if (status) add('u.status = ?', status);
   if (department_id) add('u.department_id = ?', department_id);
   if (company_id) add('u.company_id = ?', company_id);
+  if (client_id) {
+    // Registered under the client, or on any of the client's projects.
+    params.push(client_id);
+    const p = `$${params.length}`;
+    where.push(`(u.client_id = ${p} OR EXISTS (SELECT 1 FROM user_projects up JOIN projects pr ON pr.id = up.project_id WHERE up.user_id = u.id AND pr.client_id = ${p}))`);
+  }
   if (project_id) add('EXISTS (SELECT 1 FROM user_projects up WHERE up.user_id = u.id AND up.project_id = ?)', project_id);
 
   // Per-portal view: filter on this user's access row for one portal.

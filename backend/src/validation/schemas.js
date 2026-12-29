@@ -165,6 +165,8 @@ export const listUsersQuerySchema = z.object({
   department_id: z.string().uuid().optional(),
   project_id: z.string().uuid().optional(),
   company_id: z.string().uuid().optional(),
+  // EMS client: its own staff plus everyone on any of its projects.
+  client_id: z.string().uuid().optional(),
   // Per-portal access view, e.g. ?portal_code=HR_PORTAL&access=active
   portal_code: code.optional(),
   access: z.enum(['any', 'granted', 'active', 'inactive', 'none']).optional(),

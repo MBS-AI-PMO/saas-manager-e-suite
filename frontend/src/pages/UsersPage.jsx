@@ -17,8 +17,9 @@ export function UsersPage({ portals, reloadPortals, notify }) {
   // EMS projects: the project filter and the (required) project picker for new users.
   const org = useAsync(() => api.org({ activeOnly: true }), []);
   const projects = org.data?.projects ?? [];
+  const clients = org.data?.clients ?? [];
   const [searchInput, setSearchInput] = useState('');
-  const [filters, setFilters] = useState({ search: '', source: '', status: '', departmentId: '', projectId: '', page: 1, pageSize: 25 });
+  const [filters, setFilters] = useState({ search: '', source: '', status: '', departmentId: '', clientId: '', projectId: '', page: 1, pageSize: 25 });
   const set = (k, v) => setFilters((f) => ({ ...f, [k]: v, page: 1 }));
 
   useEffect(() => {
@@ -61,9 +62,23 @@ export function UsersPage({ portals, reloadPortals, notify }) {
               <Icon name="search" size={16} />
               <input type="search" placeholder="Search name, email, staff ID" aria-label="Search users" value={searchInput} onChange={(e) => setSearchInput(e.target.value)} />
             </div>
+            <select
+              className="select"
+              aria-label="Client"
+              value={filters.clientId}
+              // A project of another client would show nobody: reset it with the client.
+              onChange={(e) => setFilters((f) => ({ ...f, clientId: e.target.value, projectId: '', page: 1 }))}
+            >
+              <option value="">All clients</option>
+              {clients.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
             <select className="select" aria-label="Project" value={filters.projectId} onChange={(e) => set('projectId', e.target.value)}>
-              <option value="">All projects</option>
-              {projects.map((p) => (
+              <option value="">{filters.clientId ? 'All projects of this client' : 'All projects'}</option>
+              {projects.filter((p) => !filters.clientId || p.client_id === filters.clientId).map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.title}
                   {p.client_name ? ` · ${p.client_name}` : ''}

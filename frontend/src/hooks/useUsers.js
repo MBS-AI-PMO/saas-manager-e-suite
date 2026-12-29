@@ -33,6 +33,7 @@ export function useUsers(filters, { notify }) {
     status: filters.status || undefined,
     department_id: filters.departmentId || undefined,
     project_id: filters.projectId || undefined,
+    client_id: filters.clientId || undefined,
     portal_code: filters.portalCode || undefined,
     access: filters.portalCode && filters.access ? filters.access : undefined,
     page: filters.page,
