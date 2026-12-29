@@ -32,6 +32,10 @@ const schema = z.object({
 
   EMS_WEBHOOK_SECRET: z.string().min(32, 'EMS_WEBHOOK_SECRET must be at least 32 characters'),
   EMS_WEBHOOK_TOLERANCE_SECONDS: int(300),
+  // Optional: the HRMS address and its SAAS_INBOUND_API_KEY. When both are set, deleting an EMS user
+  // first asks the HRMS whether the employee still exists; otherwise the last HRMS sync decides.
+  EMS_API_URL: z.union([z.literal(''), z.string().url()]).optional(),
+  EMS_API_KEY: z.string().optional(),
 
   JWT_ISSUER: z.string().url(),
   // Keys as files (local) or as PEM text in the environment (containers):

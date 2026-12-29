@@ -27,10 +27,13 @@ export function UsersPage({ portals, reloadPortals, notify }) {
     return () => clearTimeout(t);
   }, [searchInput]);
 
-  const { users, meta, loading, error, reload, updateAccess, isPending } = useUsers(filters, { notify });
+  const { users, meta, loading, error, reload, updateAccess, isPending, replaceUser } = useUsers(filters, { notify });
   const [openId, setOpenId] = useState(null);
   const [creating, setCreating] = useState(false);
+  const [deleting, setDeleting] = useState(null); // user object being deleted
+  const [bulkOpen, setBulkOpen] = useState(false);
   const openUser = users.find((u) => u.id === openId);
+  const removedCount = meta.removed_from_ems ?? 0;
 
   return (
     <div className="page">
@@ -39,9 +42,16 @@ export function UsersPage({ portals, reloadPortals, notify }) {
           <h1>Users</h1>
           <p className="muted">Everyone the Identity Center knows about. EMS users are kept in sync automatically.</p>
         </div>
-        <button type="button" className="btn btn--primary" onClick={() => setCreating(true)}>
-          <Icon name="userPlus" size={16} /> Add Direct SaaS user
-        </button>
+        <div className="toolbar__right">
+          {removedCount > 0 && (
+            <button type="button" className="btn btn--danger" onClick={() => setBulkOpen(true)} title="Users the HRMS has deleted">
+              <Icon name="trash" size={16} /> Delete {removedCount} removed from HRMS
+            </button>
+          )}
+          <button type="button" className="btn btn--primary" onClick={() => setCreating(true)}>
+            <Icon name="userPlus" size={16} /> Add Direct SaaS user
+          </button>
+        </div>
       </header>
 
       <section className="card card--flush">
@@ -142,6 +152,11 @@ export function UsersPage({ portals, reloadPortals, notify }) {
                       <div className="person__text">
                         <button type="button" className="person__name link-plain" onClick={() => setOpenId(u.id)}>
                           {u.full_name} <SourceBadge source={u.source} />
+                          {u.removed_from_ems && (
+                            <span className="badge badge--muted" title="The HRMS deleted this employee. You can delete the user here.">
+                              Removed from HRMS
+                            </span>
+                          )}
                         </button>
                         <span className="person__sub">
                           {u.email}
@@ -196,9 +211,46 @@ export function UsersPage({ portals, reloadPortals, notify }) {
               await updateAccess(openUser, portal, patch);
               reloadPortals();
             }}
+            onDelete={() => setDeleting(openUser)}
           />
         )}
       </Modal>
+
+      {/* key: a fresh dialog (no old message) for every user */}
+      <DeleteUserDialog
+        key={deleting?.id ?? 'none'}
+        user={deleting}
+        onClose={() => setDeleting(null)}
+        notify={notify}
+        onDeleted={(user) => {
+          setDeleting(null);
+          setOpenId(null);
+          notify({ tone: 'success', text: `${user.full_name} deleted. Portals were told to remove their access.` });
+          reload();
+          reloadPortals();
+        }}
+        onAccessOff={(user) => {
+          replaceUser(user);
+          reloadPortals();
+        }}
+      />
+
+      <BulkDeleteDialog
+        key={bulkOpen ? 'open' : 'closed'}
+        open={bulkOpen}
+        count={removedCount}
+        onClose={() => setBulkOpen(false)}
+        onDone={(res) => {
+          setBulkOpen(false);
+          notify({
+            tone: res.errors.length ? 'error' : 'success',
+            text: `${res.deleted} user${res.deleted === 1 ? '' : 's'} deleted.${res.errors.length ? ` ${res.errors.length} could not be deleted: ${res.errors.map((e) => e.full_name).join(', ')}.` : ''}`,
+          });
+          setOpenId(null);
+          reload();
+          reloadPortals();
+        }}
+      />
 
       <CreateUserDialog
         open={creating}
@@ -218,7 +270,7 @@ export function UsersPage({ portals, reloadPortals, notify }) {
   );
 }
 
-function UserProfile({ user, portals, isPending, onChange }) {
+function UserProfile({ user, portals, isPending, onChange, onDelete }) {
   const ems = user.source === 'EMS';
   return (
     <div className="profile">
@@ -306,7 +358,166 @@ function UserProfile({ user, portals, isPending, onChange }) {
           ))}
         </div>
       )}
+
+      {!user.is_admin && (
+        <>
+          <h3 className="section-title">Delete user</h3>
+          <div className="setting-row">
+            <p className="muted small">
+              {!ems
+                ? 'Removes this user and their portal access permanently. Portals are told to remove their access first.'
+                : user.removed_from_ems
+                  ? 'The HRMS has deleted this employee. Deleting here removes the user and their portal access permanently.'
+                  : 'EMS users can only be deleted here after they are deleted in the HRMS.'}
+            </p>
+            <button type="button" className="btn btn--danger btn--sm" onClick={onDelete}>
+              <Icon name="trash" size={14} /> Delete
+            </button>
+          </div>
+        </>
+      )}
     </div>
+  );
+}
+
+/**
+ * Confirm and delete one user. When the HRMS still has an EMS user the server refuses (409 IN_EMS):
+ * the dialog then explains why and offers to turn off all their portal access instead.
+ */
+function DeleteUserDialog({ user, onClose, onDeleted, onAccessOff, notify }) {
+  const [busy, setBusy] = useState(false);
+  const [blocked, setBlocked] = useState(null); // server message when the HRMS still has them
+  const [error, setError] = useState(null);
+
+  const activePortals = (user?.portal_access ?? []).filter((a) => a.is_active).map((a) => a.portal_name);
+
+  async function remove() {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.deleteUser(user.id);
+      onDeleted(user);
+    } catch (err) {
+      if (err.status === 409 && err.details?.reason === 'IN_EMS') setBlocked(err.message);
+      else setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function accessOff() {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.revokeAllAccess(user.id);
+      onAccessOff(res.user);
+      notify({
+        tone: 'success',
+        text: res.turned_off.length ? `${user.full_name}: access turned off on ${res.turned_off.join(', ')}.` : `${user.full_name} had no active portal access.`,
+      });
+      onClose();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal
+      open={Boolean(user)}
+      onClose={onClose}
+      title={blocked ? 'Cannot delete yet' : `Delete ${user?.full_name ?? ''}?`}
+      subtitle={user?.email}
+      width={480}
+      footer={
+        <>
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>
+            {blocked ? 'Close' : 'Cancel'}
+          </button>
+          {blocked ? (
+            activePortals.length > 0 && (
+              <button type="button" className="btn btn--primary" onClick={accessOff} disabled={busy}>
+                Turn off all portal access
+              </button>
+            )
+          ) : (
+            <button type="button" className="btn btn--danger" onClick={remove} disabled={busy}>
+              <Icon name="trash" size={14} /> {busy ? 'Deleting…' : 'Delete user'}
+            </button>
+          )}
+        </>
+      }
+    >
+      {error && <div className="banner banner--error">{error}</div>}
+      {blocked ? (
+        <>
+          <div className="callout callout--warn">
+            <Icon name="alert" />
+            <span>{blocked}</span>
+          </div>
+          <p className="muted small">
+            {activePortals.length > 0
+              ? `Turning off access blocks them on ${activePortals.join(', ')} but keeps the user. When the HRMS deletes the employee, you can delete them here.`
+              : 'They have no active portal access, so they cannot open any portal.'}
+          </p>
+        </>
+      ) : (
+        <>
+          <p className="muted">
+            This removes the user, their portal access and project links from the Identity Center. It cannot be undone.
+          </p>
+          <p className="muted small">
+            {activePortals.length > 0
+              ? `${activePortals.join(', ')} will be told to remove their access first. Those portals keep their own records (for example, Payroll marks the employee inactive).`
+              : 'They have no active portal access.'}
+          </p>
+        </>
+      )}
+    </Modal>
+  );
+}
+
+/** Delete every user the HRMS has deleted, in one go. */
+function BulkDeleteDialog({ open, count, onClose, onDone }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+
+  async function run() {
+    setBusy(true);
+    setError(null);
+    try {
+      onDone(await api.deleteUsersRemovedFromEms());
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={`Delete ${count} user${count === 1 ? '' : 's'} removed from HRMS?`}
+      width={480}
+      footer={
+        <>
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>
+            Cancel
+          </button>
+          <button type="button" className="btn btn--danger" onClick={run} disabled={busy}>
+            <Icon name="trash" size={14} /> {busy ? 'Deleting…' : 'Delete all'}
+          </button>
+        </>
+      }
+    >
+      {error && <div className="banner banner--error">{error}</div>}
+      <p className="muted">
+        These EMS users were deleted in the HRMS. Their users, portal access and project links are removed from the Identity Center. It cannot be undone.
+      </p>
+      <p className="muted small">Portals that still give them access are told to remove it first. Admin accounts are never deleted.</p>
+    </Modal>
   );
 }
 

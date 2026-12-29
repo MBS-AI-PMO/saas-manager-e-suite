@@ -24,7 +24,10 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SECRET = crypto.randomBytes(32).toString('hex');
 const PORTAL_SECRET = 'portal-secret-for-tests';
 
-let db, socketServer, apiServer, portalServer, stopDispatcher, pool, base;
+let db, socketServer, apiServer, portalServer, emsApiServer, stopDispatcher, pool, base;
+// Mock HRMS pull API (GET /api/saas/v1/users/:id): ems_user_id -> 'present' | 'gone' | 'html404'; else 500.
+const emsPresence = new Map();
+const EMS_API_KEY = 'k'.repeat(40);
 const portalInbox = [];
 // Roles served by the mock portal at GET /iam/roles (tests mutate this).
 let mockPortalRoles = [];
@@ -50,7 +53,21 @@ before(async () => {
   fs.writeFileSync(path.join(keyDir, 'priv.pem'), privateKey);
   fs.writeFileSync(path.join(keyDir, 'pub.pem'), publicKey);
 
+  emsApiServer = http.createServer((req, res) => {
+    const m = req.url.match(/^\/api\/saas\/v1\/users\/(\d+)$/);
+    if (!m || req.headers['x-saas-api-key'] !== EMS_API_KEY) return res.writeHead(401).end();
+    const state = emsPresence.get(Number(m[1]));
+    const json = (code, body) => res.writeHead(code, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
+    if (state === 'present') return json(200, { data: { ems_user_id: Number(m[1]) } });
+    if (state === 'gone') return json(404, { error: { code: 'NOT_FOUND', message: 'Employee not found' } });
+    if (state === 'html404') return res.writeHead(404, { 'Content-Type': 'text/html' }).end('<h1>Not Found</h1>');
+    return json(500, { error: { code: 'INTERNAL_ERROR' } });
+  });
+  await new Promise((r) => emsApiServer.listen(0, '127.0.0.1', r));
+
   Object.assign(process.env, {
+    EMS_API_URL: `http://127.0.0.1:${emsApiServer.address().port}/`,
+    EMS_API_KEY,
     NODE_ENV: 'test',
     LOG_LEVEL: 'error',
     PGHOST: '127.0.0.1',
@@ -121,6 +138,7 @@ after(async () => {
   await stopDispatcher?.();
   await new Promise((r) => apiServer?.close(r));
   await new Promise((r) => portalServer?.close(r));
+  await new Promise((r) => emsApiServer?.close(r));
   await pool?.end();
   await socketServer?.stop();
   await db?.close();
@@ -876,6 +894,102 @@ test('overview and activity', async () => {
   const a = (await api('GET', '/api/v1/activity?limit=5', { token: adminToken })).body.data;
   assert.equal(a.length, 5);
   assert.ok(a.every((x) => x.actor_label !== 'EMS_WEBHOOK'));
+});
+
+test('delete users: blocked while in the HRMS, portals told first, bulk delete of HRMS-removed users', async () => {
+  const content = async (userId, on = true) =>
+    api('POST', '/api/v1/users/portal-access', { token: adminToken, body: { user_id: userId, portal_code: 'CONTENT', is_active: on, role_code: 'EDITOR' } });
+  const idOf = async (emsId) => (await pool.query('SELECT id FROM saas_users WHERE ems_user_id = $1', [emsId])).rows[0]?.id;
+  // Only the mock CONTENT portal takes events here (earlier tests leave others retrying).
+  await pool.query(`UPDATE portals SET webhook_url = NULL WHERE portal_code <> 'CONTENT'`);
+  await pool.query(`UPDATE portal_sync_events e SET status = 'FAILED' FROM portals p WHERE p.id = e.portal_id AND p.portal_code <> 'CONTENT' AND e.status = 'PENDING'`);
+
+  await emsWebhook('user.upserted', { users: [emsUser({ ems_user_id: 801, staff_id: 'E801', email: 'del801@corp.test', full_name: 'Del One' })] });
+  const u801 = await idOf(801);
+  assert.ok((await content(u801)).status < 300);
+  await drainOutbox();
+  portalInbox.length = 0;
+
+  // HRMS says the employee exists -> refused, with the option to turn access off.
+  emsPresence.set(801, 'present');
+  let r = await api('DELETE', `/api/v1/users/${u801}`, { token: adminToken });
+  assert.equal(r.status, 409);
+  assert.equal(r.body.error.details.reason, 'IN_EMS');
+  // A wrong HRMS URL (HTML 404) or an HRMS error is not proof: still refused while the last sync has them.
+  emsPresence.set(801, 'html404');
+  assert.equal((await api('DELETE', `/api/v1/users/${u801}`, { token: adminToken })).status, 409);
+  emsPresence.delete(801);
+  assert.equal((await api('DELETE', `/api/v1/users/${u801}`, { token: adminToken })).status, 409);
+
+  r = await api('POST', `/api/v1/users/${u801}/revoke-all`, { token: adminToken });
+  assert.equal(r.status, 200);
+  assert.ok(r.body.turned_off.includes('CONTENT'));
+  assert.ok(r.body.user.portal_access.every((a) => !a.is_active), 'every portal off');
+  await waitFor(() => portalInbox.length >= 1);
+  assert.equal(portalInbox[0].event.type, 'access.revoked');
+  assert.ok((await idOf(801)), 'user kept');
+
+  // HRMS deletes them; even with the HRMS unreachable the sync marker allows the delete.
+  assert.ok((await content(u801)).status < 300);
+  await emsWebhook('user.deleted', { ems_user_ids: [801] });
+  await drainOutbox();
+  const listed = (await api('GET', '/api/v1/users?search=del801', { token: adminToken })).body;
+  assert.equal(listed.data[0].removed_from_ems, true);
+  assert.ok(listed.meta.removed_from_ems >= 1);
+  portalInbox.length = 0;
+  r = await api('DELETE', `/api/v1/users/${u801}`, { token: adminToken });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.data.ems_user_id, 801);
+  assert.equal(await idOf(801), undefined);
+  assert.equal((await pool.query('SELECT count(*)::int AS n FROM user_portal_access WHERE user_id = $1', [u801])).rows[0].n, 0);
+  const audit = (await pool.query(`SELECT details FROM audit_log WHERE action = 'USER_DELETED' ORDER BY id DESC LIMIT 1`)).rows[0];
+  assert.equal(audit.details.email, 'del801@corp.test');
+  assert.equal((await api('DELETE', `/api/v1/users/${u801}`, { token: adminToken })).status, 404);
+
+  // HRMS says gone, no sync marker yet (still ACTIVE here): deleted, and the portal hears access.revoked first.
+  await emsWebhook('user.upserted', { users: [emsUser({ ems_user_id: 803, staff_id: 'E803', email: 'del803@corp.test', full_name: 'Del Three' })] });
+  const u803 = await idOf(803);
+  assert.ok((await content(u803)).status < 300);
+  await drainOutbox();
+  portalInbox.length = 0;
+  emsPresence.set(803, 'gone');
+  r = await api('DELETE', `/api/v1/users/${u803}`, { token: adminToken });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.data.portals_notified, 1);
+  await waitFor(() => portalInbox.length >= 1);
+  const ev = portalInbox[0].event;
+  assert.equal(ev.type, 'access.revoked');
+  assert.equal(ev.reason, 'USER_DELETED');
+  assert.equal(ev.access.status, 'INACTIVE');
+  assert.equal(ev.user.ems_user_id, 803);
+  assert.ok(portalInbox[0].valid);
+  await drainOutbox();
+
+  // Made inactive in the HRMS, then deleted there: the marker is still set, so bulk delete finds them.
+  await emsWebhook('user.upserted', { users: [emsUser({ ems_user_id: 802, staff_id: 'E802', email: 'del802@corp.test', full_name: 'Del Two', is_active: false })] });
+  assert.equal((await api('GET', '/api/v1/users?search=del802', { token: adminToken })).body.data[0].removed_from_ems, false);
+  await emsWebhook('user.deleted', { ems_user_ids: [802] });
+  const before802 = (await api('GET', '/api/v1/users?search=del802', { token: adminToken })).body;
+  assert.equal(before802.data[0].removed_from_ems, true);
+  const removedTotal = before802.meta.removed_from_ems;
+  r = await api('POST', '/api/v1/users/delete-removed', { token: adminToken });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.deleted, removedTotal);
+  assert.deepEqual(r.body.errors, []);
+  assert.equal(await idOf(802), undefined);
+  assert.equal((await api('GET', '/api/v1/users', { token: adminToken })).body.meta.removed_from_ems, 0);
+
+  // Direct SaaS users are deleted straight away; the admin's own account never is.
+  const direct = await api('POST', '/api/v1/users', {
+    token: adminToken,
+    body: { full_name: 'Temp Direct', email: 'temp.direct@corp.test', portal_access: [], project_ids: [(await pool.query('SELECT id FROM projects WHERE is_active LIMIT 1')).rows[0].id] },
+  });
+  assert.equal(direct.status, 201, JSON.stringify(direct.body));
+  assert.equal((await api('DELETE', `/api/v1/users/${direct.body.data.id}`, { token: adminToken })).status, 200);
+  const adminId = (await pool.query(`SELECT id FROM saas_users WHERE email = 'admin@test.local'`)).rows[0].id;
+  assert.equal((await api('DELETE', `/api/v1/users/${adminId}`, { token: adminToken })).status, 422);
+  assert.equal((await api('DELETE', '/api/v1/users/not-a-uuid', { token: adminToken })).status, 400);
+  assert.equal((await api('DELETE', `/api/v1/users/${adminId}`)).status, 401);
 });
 
 test('real HRMS payloads via the Laravel client (optional)', { skip: !process.env.HRMS_PATH }, async () => {

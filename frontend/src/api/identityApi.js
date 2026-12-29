@@ -47,6 +47,18 @@ export const api = {
   setPortalAccess(body) {
     return request('/users/portal-access', { method: 'POST', body });
   },
+  /** Delete permanently. 409 with details.reason "IN_EMS" while the HRMS still has the employee. */
+  async deleteUser(id) {
+    return (await request(`/users/${enc(id)}`, { method: 'DELETE' })).data;
+  },
+  /** @returns {Promise<{ deleted: number, errors: object[] }>} */
+  deleteUsersRemovedFromEms() {
+    return request('/users/delete-removed', { method: 'POST' });
+  },
+  /** @returns {Promise<{ turned_off: string[], user: object }>} */
+  revokeAllAccess(id) {
+    return request(`/users/${enc(id)}/revoke-all`, { method: 'POST' });
+  },
 
   // --- reference data ----------------------------------------------------------
   async listDepartments() {
